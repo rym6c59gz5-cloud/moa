@@ -168,6 +168,48 @@ $('exportBtn').onclick=async()=>{const name='moa-planner-backup-'+iso(new Date()
 if(matchMedia('(pointer:coarse)').matches&&navigator.canShare?.({files:[file]})){try{await navigator.share({files:[file]})}catch(e){}return}
 const a=document.createElement('a');a.href=URL.createObjectURL(file);a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(a.href),1000);toast('백업 파일을 내보냈어요')};
 navigator.storage?.persist?.();if('serviceWorker' in navigator)navigator.serviceWorker.register('sw.js');
+/* ===== 자동 동기화 (Supabase) ===== */
+const SURL='https://mmkriddgntdehfddgnhn.supabase.co',SKEY='sb_publishable_SS_5aI4OSV7j4M1-A_9D_w_P7j2Xr9V',SK='moa-sync-v1';
+let S={meta:{}};try{S={meta:{},...JSON.parse(get(SK)||'{}')}}catch(e){}
+try{if(raw&&!Array.isArray(JSON.parse(raw)))S.meta={}}catch(e){S.meta={}}
+if(S.url!==SURL)S={meta:{},url:SURL};
+let syncing=false;const keep=()=>put(SK,JSON.stringify(S));
+const canon=v=>JSON.stringify(v,(k,x)=>isObj(x)?Object.fromEntries(Object.keys(x).sort().map(n=>[n,x[n]])):x);
+const local=()=>{const m=new Map();tasks.forEach(t=>m.set('task|'+t.id,t));Object.entries(reviews).forEach(([k,v])=>m.set('review|'+k,v));if(accent)m.set('setting|accent',{value:accent});return m};
+// 마지막 확인 이후 바뀌거나 지워진 항목에 시각을 기록
+function scan(){const now=new Date().toISOString(),cur=local();let changed=false;
+ cur.forEach((v,k)=>{const h=canon(v),m=S.meta[k];if(!m||m.h!==h){S.meta[k]={h,at:m||S.linked?now:new Date(0).toISOString(),dirty:true};changed=true}});
+ for(const[k,m]of Object.entries(S.meta))if(!cur.has(k)&&!m.del){S.meta[k]={h:null,del:true,at:now,dirty:true};changed=true}
+ if(changed)keep();return changed}
+function apply(r){const k=r.kind+'|'+r.id;
+ if(r.kind==='task'){const i=tasks.findIndex(t=>t.id===r.id),t=r.deleted?null:norm([r.data])[0];if(!t){if(i>=0)tasks.splice(i,1)}else if(i>=0)tasks[i]=t;else tasks.push(t)}
+ else if(r.kind==='review'){if(r.deleted)delete reviews[r.id];else reviews[r.id]=r.data}
+ else if(k==='setting|accent'){accent=draft=r.deleted?'':r.data.value;put(AKEY,accent);paint(accent)}
+ const v=local().get(k);S.meta[k]={h:v?canon(v):null,del:!v,at:r.updated_at,dirty:false}}
+const status=s=>{$('syncStatus').textContent=s};
+const call=async(path,opt={},token)=>{const r=await fetch(SURL+path,{...opt,headers:{apikey:SKEY,'Content-Type':'application/json',...(token?{Authorization:'Bearer '+token}:{}),...opt.headers}});if(!r.ok){const e=Error((await r.text()).slice(0,160));e.status=r.status;throw e}const x=await r.text();return x?JSON.parse(x):null};
+const session=d=>{S.session={access:d.access_token,refresh:d.refresh_token,until:Date.now()+d.expires_in*1000,email:d.user.email};if(S.uid!==d.user.id){S.meta={};S.linked=false;S.uid=d.user.id}keep()};
+const typing=()=>!$('editor').classList.contains('hidden')||drag||(document.activeElement?.tagName==='TEXTAREA'&&$('reviewView').contains(document.activeElement));
+function panel(){const on=!!S.session;$('loginBox').classList.toggle('hidden',on);$('logged').classList.toggle('hidden',!on);$('who').textContent=on?S.session.email:'';if(!on)status('로그인하면 자동으로 동기화돼요.')}
+async function sync(){if(syncing||!S.session||typing())return;syncing=true;try{
+ if(Date.now()>S.session.until-60000){try{session(await call('/auth/v1/token?grant_type=refresh_token',{method:'POST',body:JSON.stringify({refresh_token:S.session.refresh})}))}catch(e){if(e.status===400||e.status===401){delete S.session;keep();panel();status('다시 로그인해 주세요.')}throw e}}
+ const tok=S.session.access,rows=[];for(let o=0;;o+=1000){const p=await call(`/rest/v1/moa_items?select=kind,id,data,updated_at,deleted&order=kind,id&limit=1000&offset=${o}`,{},tok);rows.push(...p);if(p.length<1000)break}
+ if(typing())return;
+ if(!S.linked&&!get('moa-before-sync'))put('moa-before-sync',JSON.stringify({tasks,reviews,accent}));
+ scan();let got=0;
+ for(const r of rows){const k=r.kind+'|'+r.id,m=S.meta[k],v=local().get(k);
+  if(r.deleted?!v:v&&canon(v)===canon(r.data)){S.meta[k]={h:v?canon(v):null,del:!v,at:r.updated_at,dirty:false};continue}
+  if(!m||!m.dirty||Date.parse(r.updated_at)>Date.parse(m.at)){apply(r);got++}}
+ if(got){put(KEY,JSON.stringify(tasks));put(RKEY,JSON.stringify(reviews));render()}
+ const cur=local(),out=Object.entries(S.meta).filter(([,m])=>m.dirty).map(([k,m])=>{const i=k.indexOf('|');return{k,at:m.at,h:m.h,row:{user_id:S.uid,kind:k.slice(0,i),id:k.slice(i+1),data:cur.get(k)||{},deleted:!!m.del,updated_at:m.at}}});
+ for(let i=0;i<out.length;i+=200){const part=out.slice(i,i+200);await call('/rest/v1/moa_items?on_conflict=user_id,kind,id',{method:'POST',headers:{Prefer:'resolution=merge-duplicates,return=minimal'},body:JSON.stringify(part.map(x=>x.row))},tok);part.forEach(x=>{const m=S.meta[x.k];if(m.h===x.h&&m.at===x.at)m.dirty=false})}
+ S.linked=true;keep();status('동기화 완료 '+new Date().toLocaleTimeString('ko-KR'))
+}catch(e){if(S.session)status(e.status?'동기화 실패 ('+e.status+'): '+e.message:'오프라인이에요. 연결되면 다시 시도해요.')}finally{syncing=false}}
+$('backupView').insertAdjacentHTML('afterbegin','<div class="box" style="margin-bottom:14px"><div class="boxhead"><b>자동 동기화</b><span id="who"></span></div><form id="loginBox" class="row"><input class="sel" id="email" type="email" required placeholder="이메일" autocomplete="username"><input class="sel" id="pw" type="password" required placeholder="비밀번호" autocomplete="current-password"><button class="btn primary">로그인</button></form><div class="row" id="logged"><button class="btn" id="syncNow">지금 동기화</button><button class="btn" id="logout">로그아웃</button></div><div id="syncStatus" role="status"></div><p><small>로그인한 상태에서 백업을 불러오면 다른 기기의 일정도 그 내용으로 바뀝니다.</small></p></div>');
+$('loginBox').onsubmit=async e=>{e.preventDefault();status('로그인 중…');try{session(await call('/auth/v1/token?grant_type=password',{method:'POST',body:JSON.stringify({email:$('email').value.trim(),password:$('pw').value})}));$('pw').value='';panel();sync()}catch(x){status(x.status?'로그인하지 못했어요. 이메일과 비밀번호, 계정 확인 상태를 점검해 주세요.':'서버에 연결할 수 없어요.')}};
+$('syncNow').onclick=sync;$('logout').onclick=()=>{delete S.session;keep();panel()};
+panel();setTimeout(sync,0);setInterval(()=>{if(scan())sync()},3000);setInterval(()=>{if(!document.hidden)sync()},30000);
+window.addEventListener('online',sync);document.addEventListener('visibilitychange',()=>{scan();sync()});
 render();
 })();
 </script>
